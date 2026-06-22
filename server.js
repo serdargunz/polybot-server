@@ -29,7 +29,10 @@ const { FiveMinSniper } = require("./five-min-sniper");
 const { TechnicalAnalysis } = require("./technical-analysis");
 const { KalshiClient } = require("./kalshi-client");
 const { UnifiedMarketMaker } = require("./unified-mm");
+const { RealTimePriceFeed } = require("./price-feed");
+const { Metrics } = require("./metrics");
 const taEngine = new TechnicalAnalysis();
+const metrics = new Metrics();
 
 const app = express();
 app.use(cors());
@@ -126,6 +129,20 @@ function log(msg, type = "info") {
   console.log(`${colors[type] || "\x1b[0m"}[${type.toUpperCase()}]\x1b[0m ${msg}`);
 }
 
+// Real-time BTC/ETH feed. Each tick updates state so the rest of the app
+// (and the dashboard) see a live price, while the feed object itself
+// tracks how STALE that price is so strategies can refuse to trade on it.
+const priceFeed = new RealTimePriceFeed({
+  symbols: ["BTC", "ETH"],
+  onLog: log,
+  onTick: (sym, price) => {
+    if (sym !== "BTC") return;
+    state.btcPrice = price;
+    state.btcHistory.push(price);
+    if (state.btcHistory.length > 300) state.btcHistory = state.btcHistory.slice(-300);
+  },
+});
+
 // ════════════════════════════════════════════════════════════
 //  WALLET & CLOB AUTHENTICATION
 // ════════════════════════════════════════════════════════════
@@ -196,61 +213,33 @@ async function initWallet() {
 }
 
 // ════════════════════════════════════════════════════════════
-//  BTC PRICE FEED (CoinGecko REST — works worldwide including US)
+//  BTC PRICE FEED — real-time WS (see price-feed.js)
 // ════════════════════════════════════════════════════════════
 function startBtcPriceFeed() {
-  const fetchPrice = async () => {
-    // Try CoinGecko first (works in US)
+  // Primary: real-time WebSocket feed (Coinbase). Sub-second ticks update
+  // state.btcPrice via the onTick handler wired next to the feed instance.
+  priceFeed.start();
+
+  // Secondary, best-effort: poll CoinGecko occasionally JUST for the
+  // 24h-change figure on the dashboard, and to seed a price before the WS
+  // connects. The WS ticker is the source of truth for price. Failures
+  // here are silent — they never affect trading.
+  const fetch24h = async () => {
     try {
       const res = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd&include_24hr_change=true");
       if (res.ok) {
         const d = await res.json();
-        if (d.bitcoin && d.bitcoin.usd) {
-          state.btcPrice = d.bitcoin.usd;
-          state.btc24hChange = d.bitcoin.usd_24h_change || 0;
-          state.btcHistory.push(state.btcPrice);
-          if (state.btcHistory.length > 300) state.btcHistory = state.btcHistory.slice(-300);
-          return;
+        if (d.bitcoin) {
+          if (state.btcPrice == null && d.bitcoin.usd) state.btcPrice = d.bitcoin.usd;
+          if (typeof d.bitcoin.usd_24h_change === "number") state.btc24hChange = d.bitcoin.usd_24h_change;
         }
       }
     } catch {}
-
-    // Fallback: CoinCap API
-    try {
-      const res = await fetch("https://api.coincap.io/v2/assets/bitcoin");
-      if (res.ok) {
-        const d = await res.json();
-        if (d.data && d.data.priceUsd) {
-          state.btcPrice = parseFloat(d.data.priceUsd);
-          state.btc24hChange = parseFloat(d.data.changePercent24Hr || 0);
-          state.btcHistory.push(state.btcPrice);
-          if (state.btcHistory.length > 300) state.btcHistory = state.btcHistory.slice(-300);
-          return;
-        }
-      }
-    } catch {}
-
-    // Fallback: Blockchain.info
-    try {
-      const res = await fetch("https://blockchain.info/ticker");
-      if (res.ok) {
-        const d = await res.json();
-        if (d.USD && d.USD.last) {
-          state.btcPrice = d.USD.last;
-          state.btcHistory.push(state.btcPrice);
-          if (state.btcHistory.length > 300) state.btcHistory = state.btcHistory.slice(-300);
-          return;
-        }
-      }
-    } catch {}
-
-    log("All BTC price feeds failed — retrying", "warn");
   };
+  fetch24h();
+  setInterval(fetch24h, 30000);
 
-  // Fetch immediately, then every 3 seconds
-  fetchPrice();
-  setInterval(fetchPrice, 3000);
-  log("BTC price feed started (CoinGecko + CoinCap + Blockchain.info)", "info");
+  log("Price feed started — real-time Coinbase WS (primary), CoinGecko 24h-change (secondary)", "info");
 }
 
 // ════════════════════════════════════════════════════════════
@@ -837,18 +826,28 @@ async function executeTrade(signal, analysis) {
 }
 
 async function settlePosition(position) {
-  // Realistic settlement: use Claude's probability estimate to simulate outcome
-  // If Claude said 70% chance YES and we bought YES, we win 70% of the time
-  const prob = position.claudeProb || 0.5;
-  const random = Math.random();
-
-  // Determine if YES actually happens (based on Claude's estimate)
-  const yesHappened = random < prob;
+  // HONEST paper settlement.
+  //
+  // The old version rolled the dice against the bot's OWN probability
+  // estimate (claudeProb), so every trade won at exactly the rate the bot
+  // claimed — paper could NEVER reveal a bad edge. We instead settle at the
+  // MARKET-IMPLIED probability (the price actually paid): a contract bought
+  // at $0.60 resolves YES ~60% of the time. That makes a no-edge strategy
+  // break even before costs and lose after them — the truth we want paper
+  // to show. A real edge only appears if the bot systematically pays less
+  // than true probability AND is right, which a simulator cannot fake.
+  const marketYesProb = position.side === "YES" ? position.price : 1 - position.price;
+  const clamped = Math.max(0.01, Math.min(0.99, marketYesProb));
+  const yesHappened = Math.random() < clamped;
   const won = (position.side === "YES" && yesHappened) || (position.side === "NO" && !yesHappened);
 
-  // Payout: if you win, you get $1 per share. If you lose, you get $0.
-  const payout = won ? position.shares * 1.0 : 0; // $1 per share on win
-  const pnl = payout - position.amount;
+  // Payout: $1 per share on win, $0 on loss — minus realistic costs.
+  const fillPrice = Math.min(0.999, position.price * (1 + metrics.costs.slippageBps / 10000));
+  const { slippage, fees } = metrics.tradeCost(position.shares, position.price, fillPrice);
+  const payoutGross = won ? position.shares * 1.0 : 0;
+  const pnlGross = payoutGross - position.amount;
+  const pnl = pnlGross - slippage - fees;
+  const payout = payoutGross - slippage - fees;
 
   state.balance += payout;
   state.positions = state.positions.filter((p) => p.id !== position.id);
@@ -857,13 +856,21 @@ async function settlePosition(position) {
   state.stats.totalPnl += pnl;
   state.stats.dailyPnl += pnl;
 
+  metrics.record({
+    strategy: position.strategy || "claude", side: position.side,
+    quotedPrice: position.price, fillPrice, shares: position.shares,
+    won, pnlGross, fees, slippage,
+  });
+
   const trade = {
     ...position,
     result: won ? "WIN" : "LOSS",
     pnl: +pnl.toFixed(2),
     payout: +payout.toFixed(2),
+    fees: +fees.toFixed(3),
+    slippage: +slippage.toFixed(3),
     settledAt: new Date(),
-    settlementMethod: "probability_sim",
+    settlementMethod: "market_implied",
   };
   state.trades.unshift(trade);
   if (state.trades.length > 500) state.trades = state.trades.slice(0, 500);
@@ -1082,6 +1089,11 @@ function stopMarketMaker() {
 let apexInterval = null;
 let apexActive = false;
 
+// Max age (ms) of the BTC price before APEX refuses to act on it. The
+// whole strategy lives in the final seconds of a 5-min window, so a price
+// older than a couple seconds is worse than useless.
+const APEX_MAX_PRICE_AGE_MS = 2500;
+
 function startApex() {
   if (apexActive) return;
   apexActive = true;
@@ -1094,9 +1106,13 @@ function startApex() {
   apexInterval = setInterval(() => {
     if (!apexActive) { clearInterval(apexInterval); return; }
 
-    // Feed current BTC price to apex engine
-    if (state.btcPrice) {
-      apex.tick(state.btcPrice, "coingecko");
+    // Feed the real-time price to the apex engine — but ONLY if it's fresh.
+    // Acting on a stale price is how this strategy quietly loses: the market
+    // has already moved and we'd be trading a frozen number.
+    const btcAge = priceFeed.getAgeMs("BTC");
+    const priceFresh = state.btcPrice != null && btcAge <= APEX_MAX_PRICE_AGE_MS;
+    if (priceFresh) {
+      apex.tick(state.btcPrice, priceFeed.getSource());
     }
 
     // Evaluate
@@ -1110,6 +1126,17 @@ function startApex() {
     }
 
     if (decision.shouldTrade) {
+      // Guardrails the original bot lacked:
+      //   • never act on a stale price
+      //   • never place a LIVE order on a simulated feed
+      if (!priceFresh) {
+        log(`⏭ APEX skip — price stale (${btcAge === Infinity ? "no feed" : Math.round(btcAge) + "ms old"})`, "warn");
+        return;
+      }
+      if (state.mode === "live" && priceFeed.isSimulated()) {
+        log(`⛔ APEX skip — refusing LIVE trade on a SIMULATED price feed`, "warn");
+        return;
+      }
       log(``, "trade");
       log(`🎯 ══════ APEX TRADE ══════`, "trade");
       log(`   Side: ${decision.side} | Price: $${decision.price} | Size: $${decision.size}`, "trade");
@@ -1146,32 +1173,59 @@ function startApex() {
       // Settle when window closes (remaining seconds + buffer)
       const settleIn = (status.remaining + 5) * 1000;
       setTimeout(() => {
-        // Simulate settlement based on final BTC price vs window open
-        const finalPrice = state.btcPrice;
+        // 1) Realized outcome from the REAL price move over the window.
+        const finalPrice = priceFeed.getPrice("BTC") || state.btcPrice;
         const openPrice = apex.priceEngine.windowOpen || finalPrice;
         const btcWentUp = finalPrice >= openPrice;
-        const won = (trade.side === "YES" && btcWentUp) || (trade.side === "NO" && !btcWentUp);
-        const payout = won ? trade.shares * 1.0 : 0;
-        const pnl = payout - trade.amount;
+        const sideWon = (trade.side === "YES" && btcWentUp) || (trade.side === "NO" && !btcWentUp);
 
-        state.balance += payout;
+        // 2) Adverse selection: a resting MAKER order does not auto-fill.
+        //    It fills mostly when our side is about to LOSE (a rational
+        //    counterparty won't sell us an obvious winner cheap). Model it.
+        const { filled, fillPrice } = metrics.simulateMakerFill(trade.price, sideWon);
         state.positions = state.positions.filter(p => p.id !== trade.id);
-        state.stats.wins += won ? 1 : 0;
-        state.stats.losses += won ? 0 : 1;
+
+        if (!filled) {
+          // Order expired unfilled — refund the reserved stake, no P&L.
+          // This is the trade that "would have won" but you never got on.
+          state.balance += trade.amount;
+          state.stats.dailyTrades = Math.max(0, state.stats.dailyTrades - 1);
+          state.trades.unshift({ ...trade, result: "NO_FILL", pnl: 0, filled: false, btcOpen: openPrice, btcClose: finalPrice, settledAt: new Date() });
+          if (state.trades.length > 500) state.trades = state.trades.slice(0, 500);
+          log(`↩ APEX maker @ $${trade.price} did NOT fill (no counterparty) — ${sideWon ? "missed a winner" : "dodged a loser"}`, "info");
+          return;
+        }
+
+        // 3) Filled — apply real costs and settle on the real outcome.
+        const shares = trade.amount / fillPrice;
+        const { slippage, fees } = metrics.tradeCost(shares, trade.price, fillPrice);
+        const payoutGross = sideWon ? shares * 1.0 : 0;
+        const pnlGross = payoutGross - trade.amount;
+        const pnl = pnlGross - slippage - fees;
+
+        state.balance += payoutGross - slippage - fees;
+        state.stats.wins += sideWon ? 1 : 0;
+        state.stats.losses += sideWon ? 0 : 1;
         state.stats.totalPnl += pnl;
         state.stats.dailyPnl += pnl;
-        apex.recordResult(won, pnl);
+        apex.recordResult(sideWon, pnl);
+
+        metrics.record({
+          strategy: "APEX", side: trade.side, quotedPrice: trade.price, fillPrice,
+          shares, won: sideWon, pnlGross, fees, slippage,
+          priceAgeMs: priceFeed.getAgeMs("BTC"),
+        });
 
         state.trades.unshift({
-          ...trade, result: won ? "WIN" : "LOSS",
-          pnl: +pnl.toFixed(2), payout: +payout.toFixed(2),
-          btcOpen: openPrice, btcClose: finalPrice,
-          settledAt: new Date(),
+          ...trade, result: sideWon ? "WIN" : "LOSS",
+          pnl: +pnl.toFixed(2), payout: +payoutGross.toFixed(2),
+          fillPrice: +fillPrice.toFixed(3), fees: +fees.toFixed(3), slippage: +slippage.toFixed(3),
+          filled: true, btcOpen: openPrice, btcClose: finalPrice, settledAt: new Date(),
         });
         if (state.trades.length > 500) state.trades = state.trades.slice(0, 500);
 
-        const resultMsg = `${won ? "✅" : "❌"} APEX ${trade.side} @ $${trade.price} → ${won?"+":""}$${pnl.toFixed(2)} | BTC ${openPrice.toFixed(0)}→${finalPrice.toFixed(0)}`;
-        log(resultMsg, won ? "trade" : "error");
+        const resultMsg = `${sideWon ? "✅" : "❌"} APEX ${trade.side} filled @ $${fillPrice.toFixed(3)} → ${sideWon?"+":""}$${pnl.toFixed(2)} | BTC ${openPrice.toFixed(0)}→${finalPrice.toFixed(0)}`;
+        log(resultMsg, sideWon ? "trade" : "error");
         sendTelegram(resultMsg);
       }, settleIn);
     }
@@ -1197,8 +1251,15 @@ app.get("/api/health", (req, res) => {
     botActive: state.botActive,
     mode: state.mode,
     btcPrice: state.btcPrice,
+    priceFeed: { source: priceFeed.getSource(), btcAgeMs: state.btcPrice != null ? priceFeed.getAgeMs("BTC") : null, stale: priceFeed.isStale("BTC") },
     uptime: process.uptime(),
   });
+});
+
+// Honest performance metrics — the numbers that actually decide go/no-go.
+// Separate from /api/state so you can poll it cheaply and watch the verdict.
+app.get("/api/metrics", (req, res) => {
+  res.json({ ...metrics.summary(), priceFeed: priceFeed.getStats(), costModel: metrics.costs, fillModel: metrics.fillModel });
 });
 
 // Full state for dashboard
@@ -1218,6 +1279,8 @@ app.get("/api/state", (req, res) => {
     stats: state.stats,
     winRate: totalTrades > 0 ? (state.stats.wins / totalTrades * 100).toFixed(1) : null,
     roi: ((state.stats.totalPnl / 500) * 100).toFixed(1),
+    metrics: metrics.summary(),
+    priceFeed: priceFeed.getStats(),
     lastAnalysis: state.lastAnalysis,
     selectedMarket: state.selectedMarket ? {
       question: state.selectedMarket.question,
